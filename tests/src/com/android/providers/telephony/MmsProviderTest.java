@@ -36,7 +36,11 @@ import android.content.res.Resources;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.UserHandle;
+import android.os.UserManager;
 import android.provider.Telephony;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.test.mock.MockContentResolver;
 import com.android.internal.telephony.metrics.ReadRestrictionStatsLogger;
@@ -47,7 +51,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import org.mockito.Mock;
-
+import java.util.ArrayList;
+import java.util.List;
 import junit.framework.TestCase;
 
 import org.junit.Test;
@@ -94,6 +99,28 @@ public class MmsProviderTest extends TestCase {
         when(context.getResources()).thenReturn(resources);
         when(resources.getString(anyInt())).thenReturn("");
         ReadRestrictionStatsLogger.setInstance(mock(ReadRestrictionStatsLogger.class));
+
+        SubscriptionManager subscriptionManager = mock(SubscriptionManager.class);
+        UserManager userManager = mock(UserManager.class);
+        when(context.getSystemServiceName(eq(SubscriptionManager.class)))
+                .thenReturn(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+        when(context.getSystemService(eq(Context.TELEPHONY_SUBSCRIPTION_SERVICE)))
+                .thenReturn(subscriptionManager);
+        when(context.getSystemServiceName(eq(UserManager.class)))
+                .thenReturn(Context.USER_SERVICE);
+        when(context.getSystemService(eq(Context.USER_SERVICE)))
+                .thenReturn(userManager);
+
+        List<SubscriptionInfo> subInfoList = new ArrayList<>();
+        SubscriptionInfo subInfo = mock(SubscriptionInfo.class);
+        when(subInfo.getSubscriptionId()).thenReturn(1);
+        subInfoList.add(subInfo);
+
+        when(subscriptionManager.getSubscriptionInfoListAssociatedWithUser(any(UserHandle.class)))
+                .thenReturn(subInfoList);
+        when(subscriptionManager.isSubscriptionAssociatedWithUser(anyInt(), any(UserHandle.class)))
+                .thenReturn(true);
+        when(userManager.isManagedProfile(anyInt())).thenReturn(false);
 
         /**
          * This is used to give the MmsProviderTest a mocked context which takes a
@@ -240,6 +267,25 @@ public class MmsProviderTest extends TestCase {
     }
 
     @Test
+    public void testDelete_withUnbalancedParentheses_returnsZero() {
+        Uri testUri = Telephony.Mms.CONTENT_URI;
+        String maliciousSelection = "1=1) OR (1=1";
+        int count = mMmsProviderTestable.delete(testUri, maliciousSelection, null);
+        assertEquals(0, count);
+    }
+
+    @Test
+    public void testUpdate_withUnbalancedParentheses_returnsZero() {
+        Uri testUri = Telephony.Mms.CONTENT_URI;
+        ContentValues values = new ContentValues();
+        values.put(Telephony.Mms.READ, 1);
+        String maliciousSelection = "1=1) OR (1=1";
+        int count = mMmsProviderTestable.update(testUri, values, maliciousSelection, null);
+        assertEquals(0, count);
+    }
+
+
+    @Test
     public void testQuery_withProperlyBalancedParentheses_doesNotReturnNull() {
         Uri testUri = Telephony.Mms.CONTENT_URI;
         String[] projection = new String[]{"_id"};
@@ -272,5 +318,109 @@ public class MmsProviderTest extends TestCase {
                 }
             }
         }
+    }
+
+    @Test
+    public void testDelete_withSelectionArgs_doesNotCheckSelectionArgsForForbiddenColumns() {
+        Uri testUri = Telephony.Mms.CONTENT_URI;
+        String selection = "thread_id=?";
+        // "restricted" is a forbidden column.
+        // If selectionArgs is checked, it would throw an exception.
+        String[] selectionArgs = new String[]{"restricted"};
+
+        try {
+            mMmsProviderTestable.delete(testUri, selection, selectionArgs);
+        } catch (IllegalArgumentException e) {
+            fail("delete should not throw IllegalArgumentException for selectionArgs: "
+                    + e.getMessage());
+        }
+    }
+
+    @Test
+    public void testUpdate_withSelectionArgs_doesNotCheckSelectionArgsForForbiddenColumns() {
+        Uri testUri = Telephony.Mms.CONTENT_URI;
+        ContentValues values = new ContentValues();
+        values.put(Telephony.Mms.READ, 1);
+        String selection = "thread_id=?";
+        // "restricted" is a forbidden column.
+        // If selectionArgs is checked, it would throw an exception.
+        String[] selectionArgs = new String[]{"restricted"};
+
+        try {
+            mMmsProviderTestable.update(testUri, values, selection, selectionArgs);
+        } catch (IllegalArgumentException e) {
+            fail("update should not throw IllegalArgumentException for selectionArgs: "
+                    + e.getMessage());
+        }
+    }
+
+    @Test
+    public void testInsertMms_withAddressAndThreadId_removesAddressColumn() {
+        final ContentValues values = getTestContentValues();
+        values.put(Telephony.Mms.THREAD_ID, 1);
+        values.put(Telephony.CanonicalAddressesColumns.ADDRESS, "12345");
+
+        Uri expected = Uri.parse("content://mms/1");
+        Uri actual = mContentResolver.insert(Telephony.Mms.CONTENT_URI, values);
+
+        assertEquals(expected, actual);
+    }
+
+    @Test
+    public void testUpdateMms_withAddress_removesAddressColumn() {
+        final ContentValues values = getTestContentValues();
+        Uri uri = mContentResolver.insert(Telephony.Mms.CONTENT_URI, values);
+        assertNotNull(uri);
+
+        final ContentValues updateValues = new ContentValues();
+        updateValues.put(Telephony.Mms.SUBJECT, "new subject");
+        updateValues.put(Telephony.CanonicalAddressesColumns.ADDRESS, "12345");
+
+        int count = mContentResolver.update(uri, updateValues, null, null);
+        assertEquals(1, count);
+    }
+
+    @Test
+    public void testInsertMms_withoutSubId_defaultsToInvalidSubIdWithoutCrash() {
+        final ContentValues values = getTestContentValues();
+        values.remove(Telephony.Mms.SUBSCRIPTION_ID);
+
+        Uri expected = Uri.parse("content://mms/1");
+        Uri actual = mContentResolver.insert(Telephony.Mms.CONTENT_URI, values);
+
+        assertEquals(expected, actual);
+    }
+
+    @Test
+    public void testQuery_withSubquery_throwsIllegalArgumentException() {
+        MmsProvider.ProviderUtilWrapper providerUtilWrapper =
+                mock(MmsProvider.ProviderUtilWrapper.class);
+        when(providerUtilWrapper.isAccessRestricted(
+                any(Context.class), anyString(), anyInt())).thenReturn(true);
+        mMmsProviderTestable.setProviderUtilWrapper(providerUtilWrapper);
+
+        Uri testUri = Telephony.Mms.CONTENT_URI;
+        String[] projection = new String[]{"(SELECT _id FROM sms) AS id"};
+
+        org.junit.Assert.assertThrows(IllegalArgumentException.class, () ->
+                mMmsProviderTestable.query(testUri, projection, null, null, null));
+    }
+
+    @Test
+    public void testInsert_unassociatedSubId_forAddrOrPartTable_isBlocked() {
+        SubscriptionManager mockSubManager = mock(SubscriptionManager.class);
+        when(context.getSystemService(SubscriptionManager.class)).thenReturn(mockSubManager);
+        when(context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE)).thenReturn(mockSubManager);
+        when(mockSubManager.isSubscriptionAssociatedWithUser(eq(1), any(UserHandle.class)))
+                .thenReturn(false);
+
+        ContentValues values = new ContentValues();
+        values.put(Telephony.Mms.SUBSCRIPTION_ID, 1);
+        values.put(Telephony.Mms.Addr.ADDRESS, "12345");
+        values.put(Telephony.Mms.Addr.TYPE, 151);
+
+        Uri addrUri = Uri.parse("content://mms/1/addr");
+        Uri resultUri = mContentResolver.insert(addrUri, values);
+        assertNull(resultUri);
     }
 }
