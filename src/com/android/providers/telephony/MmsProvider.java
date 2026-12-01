@@ -271,6 +271,14 @@ public class MmsProvider extends ContentProvider {
 
         final String pduTable = getPduTable(accessRestricted);
         SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        if (accessRestricted) {
+            // Enable strict mode to validate columns against projection map and prevent SQL
+            // injection in WHERE clauses.
+            qb.setStrict(true);
+            // Enable strict grammar check to validate SQL syntax and prevent syntax-based
+            // injections (e.g. mismatched parentheses).
+            qb.setStrictGrammar(true);
+        }
 
         // Generate the body of the query.
         int match = sURLMatcher.match(uri);
@@ -372,7 +380,12 @@ public class MmsProvider extends ContentProvider {
             // No subscriptions associated with user, return empty cursor.
             return new MatrixCursor((projection == null) ? (new String[] {}) : projection);
         }
-        selection = DatabaseUtils.concatenateWhere(selection, selectionBySubIds);
+        if (!TextUtils.isEmpty(selectionBySubIds)) {
+            // Use appendWhereStandalone to safely append the subId filter.
+            // This automatically wraps the filter in parentheses, preventing the caller's
+            // selection from escaping its scope and bypassing the filter.
+            qb.appendWhereStandalone(selectionBySubIds);
+        }
 
         String finalSortOrder = null;
         if (TextUtils.isEmpty(sortOrder)) {
@@ -752,14 +765,14 @@ public class MmsProvider extends ContentProvider {
             }
         }
 
-        if (table.equals(TABLE_PDU)) {
-            if (!ProviderUtil.allowInteractingWithEntryOfSubscription(getContext(), subId,
-                    callerUserHandle)) {
-                TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(getContext(), subId,
-                        callerUid, callerPkg);
-                return null;
-            }
+        if (!ProviderUtil.allowInteractingWithEntryOfSubscription(
+                getContext(), subId, callerUserHandle)) {
+            TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(
+                    getContext(), subId, callerUid, callerPkg);
+            return null;
+        }
 
+        if (table.equals(TABLE_PDU)) {
             boolean addDate = !values.containsKey(Mms.DATE);
             boolean addMsgBox = !values.containsKey(Mms.MESSAGE_BOX);
 
@@ -1070,6 +1083,13 @@ public class MmsProvider extends ContentProvider {
     /** Internal implementation of the database operation. */
     public int deleteInternal(Uri uri, String selection,
             String[] selectionArgs) {
+        try {
+            SqlQueryChecker.checkSelection(selection);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Delete rejected: " + e.getMessage());
+            return 0;
+        }
+
         final UserHandle callerUserHandle = Binder.getCallingUserHandle();
         int match = sURLMatcher.match(uri);
         if (LOCAL_LOGV) {
@@ -1309,6 +1329,13 @@ public class MmsProvider extends ContentProvider {
     /** Internal implementation of the database operation. */
     public int updateInternal(Uri uri, ContentValues values,
             String selection, String[] selectionArgs) {
+        try {
+            SqlQueryChecker.checkSelection(selection);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Update rejected: " + e.getMessage());
+            return 0;
+        }
+
         // The _data column is filled internally in MmsProvider, so this check is just to avoid
         // it from being inadvertently set. This is not supposed to be a protection against
         // malicious attack, since sql injection could still be attempted to bypass the check. On
